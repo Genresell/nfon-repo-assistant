@@ -1,0 +1,22 @@
+# Secrets and environment files
+.env
+*.env
+
+# Python virtual environments
+.venv/
+venv/
+
+# ChromaDB vector store
+chroma_storage/
+
+# Bytecode and caches
+__pycache__/
+*.pyc
+
+# System files
+.DS_Store
+
+# Data produced by ingestion pipeline
+data/
+chroma_storage/
+repos/
