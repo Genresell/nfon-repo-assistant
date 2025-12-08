@@ -1,27 +1,44 @@
-import os
+"""
+config.py
+
+Application configuration using environment variables.
+
+Responsibilities:
+- Load configuration from .env / environment
+- Provide a single Settings object to the rest of the app
+"""
+
 from pathlib import Path
-from dotenv import load_dotenv
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field
 
-load_dotenv()
 
-# Base directories
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-REPOS_DIR = DATA_DIR / "repos"
-VECTOR_DB_DIR = DATA_DIR / "vectorstores"
+class Settings(BaseSettings):
+    # OpenAI
+    openai_api_key: str = Field(..., env="OPENAI_API_KEY")
+    openai_model: str = Field("gpt-4o-mini", env="OPENAI_MODEL")
 
-# Ensure directories exist
-REPOS_DIR.mkdir(parents=True, exist_ok=True)
-VECTOR_DB_DIR.mkdir(parents=True, exist_ok=True)
+    # Neo4j
+    neo4j_uri: str = Field("bolt://127.0.0.1:7687", env="NEO4J_URI")
+    neo4j_user: str = Field("neo4j", env="NEO4J_USER")
+    neo4j_password: str = Field(..., env="NEO4J_PASSWORD")
 
-# Neo4j config (set in .env or env vars)
-NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
-NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
-NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
+    # Vector DB path
+    vector_db_dir: Path = Field(Path("./chroma_storage"), env="VECTOR_DB_DIR")
 
-# LLM – for now we assume OpenAI compatible API
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")  # or gpt-3.5-turbo, etc.
+    # Embedding model
+    embedding_model_name: str = Field(
+        "all-MiniLM-L6-v2",
+        env="EMBEDDING_MODEL_NAME",
+    )
 
-# Embeddings model
-EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL_NAME", "all-MiniLM-L6-v2")
+    # Logging level
+    log_level: str = Field("INFO", env="LOG_LEVEL")
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+    )
+
+
+SETTINGS = Settings()

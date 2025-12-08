@@ -1,40 +1,39 @@
-from typing import List, Dict, Optional
+"""
+backend.py
 
+Responsibilities:
+- Expose HTTP API for:
+  - /ingest_repo
+  - /repos
+  - /chat
+- Wire together ingestion, graph QA, RAG QA, and routing services.
+
+Business logic lives in service classes to follow SOLID principles.
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Dict, List, Optional
+
+import chromadb
+from chromadb import PersistentClient
 from fastapi import FastAPI, HTTPException
+from neo4j import GraphDatabase, Driver
+from neo4j.exceptions import CypherSyntaxError
+from openai import OpenAI
 from pydantic import BaseModel
 
-from neo4j import GraphDatabase
-from neo4j.exceptions import CypherSyntaxError
-import chromadb
-
-from openai import OpenAI
-
-from config import (
-    NEO4J_URI,
-    NEO4J_USER,
-    NEO4J_PASSWORD,
-    VECTOR_DB_DIR,
-    OPENAI_API_KEY,
-    OPENAI_MODEL,
-)
-from ingestion import ingest_repo, RepoInfo
-
-# ----- FastAPI App -----
-app = FastAPI(title="Repo Assistant Backend")
-
-# ----- OpenAI Client -----
-client = OpenAI(api_key=OPENAI_API_KEY)
-
-# ----- Neo4j & Chroma Setup -----
-neo4j_driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
-chroma_client = chromadb.PersistentClient(path=str(VECTOR_DB_DIR))
-collection = chroma_client.get_or_create_collection("repos")
-
-# Simple in-memory registry of ingested repos
-REPOS_REGISTRY: Dict[str, Dict] = {}
+from config import SETTINGS
+from ingestion import RepoIngestionService, RepoInfo
 
 
-# ====== Request Models ======
+# ---------- Models ----------
+
+class QuestionType(str, Enum):
+    GRAPH_METADATA = "GRAPH_METADATA"
+    CODE_SEMANTICS = "CODE_SEMANTICS"
+
 
 class IngestRequest(BaseModel):
     repo_url: str
@@ -47,44 +46,43 @@ class ChatRequest(BaseModel):
     session_id: Optional[str] = None
 
 
-# ====== Helper: Clean Cypher from LLM ======
+# ---------- LLM Wrapper ----------
 
-def clean_cypher(raw: str) -> str:
+class LLMClient:
     """
-    Clean LLM output so Neo4j receives pure Cypher:
-    - Remove ```...``` fences
-    - Remove optional 'cypher' language tag
-    - Strip whitespace
+    Thin wrapper around OpenAI client to centralize model usage.
     """
-    text = raw.strip()
 
-    # If it contains code fences, keep only inside the first/last fence
-    if "```" in text:
-        parts = text.split("```")
-        # typical pattern: ```cypher\nMATCH...\n```
-        # parts[1] should be "cypher\nMATCH..." or "MATCH..."
-        if len(parts) >= 2:
-            text = parts[1].strip()
-        # If there's still another fence, strip everything after it
-        if "```" in text:
-            text = text.split("```")[0].strip()
+    def __init__(self, api_key: str, model: str) -> None:
+        self._client = OpenAI(api_key=api_key)
+        self._model = model
 
-    # Remove leading 'cypher' tag if present
-    if text.lower().startswith("cypher"):
-        text = text[len("cypher"):].strip()
-
-    return text
+    def chat(self, prompt: str, temperature: float = 0.0) -> str:
+        """
+        Single-turn chat where we send a single user message with a prompt.
+        """
+        response = self._client.chat.completions.create(
+            model=self._model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=temperature,
+        )
+        return response.choices[0].message.content.strip()
 
 
-# ====== Classifier (can keep or later replace with heuristics) ======
+# ---------- Services ----------
 
-def classify_question(message: str) -> str:
+class QuestionClassifier:
     """
-    Use LLM to classify question type:
-    - GRAPH_METADATA (authors, commits, files, endpoints, history)
-    - CODE_SEMANTICS (how code works, logic, behavior, architecture)
+    Decide whether a question is better answered by the KG or RAG.
+
+    This can be LLM-based, heuristic, or a mix.
     """
-    prompt = f"""
+
+    def __init__(self, llm: LLMClient) -> None:
+        self._llm = llm
+
+    def classify(self, message: str) -> QuestionType:
+        prompt = f"""
 You are a classifier. Classify the user's question into one of:
 - GRAPH_METADATA
 - CODE_SEMANTICS
@@ -99,25 +97,40 @@ Question: {message}
 
 Return only one label: GRAPH_METADATA or CODE_SEMANTICS.
 """
-    resp = client.chat.completions.create(
-        model=OPENAI_MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0,
-    )
-    result = resp.choices[0].message.content.strip()
-    if "GRAPH" in result.upper():
-        return "GRAPH_METADATA"
-    return "CODE_SEMANTICS"
+        result = self._llm.chat(prompt, temperature=0.0).upper()
+        return QuestionType.GRAPH_METADATA if "GRAPH" in result else QuestionType.CODE_SEMANTICS
 
 
-# ====== Cypher Generation ======
-
-def generate_cypher(repo_id: str, question: str) -> str:
+class GraphQAService:
     """
-    Generate a Cypher query for Neo4j using LLM.
-    The query MUST filter by repo_id using $repo_id parameter.
+    Handle KG-based question answering using Neo4j.
     """
-    schema = """
+
+    def __init__(self, driver: Driver, llm: LLMClient) -> None:
+        self._driver = driver
+        self._llm = llm
+
+    @staticmethod
+    def _clean_cypher(raw: str) -> str:
+        """
+        Remove markdown fences / language tags from LLM output.
+        """
+        text = raw.strip()
+
+        if "```" in text:
+            parts = text.split("```")
+            if len(parts) >= 2:
+                text = parts[1].strip()
+            if "```" in text:
+                text = text.split("```")[0].strip()
+
+        if text.lower().startswith("cypher"):
+            text = text[len("cypher"):].strip()
+
+        return text
+
+    def _generate_cypher(self, repo_id: str, question: str) -> str:
+        schema = """
 Nodes:
 - Repo(repo_id, name, url)
 - File(path, language, repo_id)
@@ -134,7 +147,7 @@ Relationships:
 - (Commit)-[:AUTHORED_BY]->(Author)
 """
 
-    prompt = f"""
+        prompt = f"""
 You write Cypher queries for a Neo4j database.
 
 Schema:
@@ -147,59 +160,40 @@ Rules:
 - Do NOT use subqueries, APOC, procedures or advanced features.
 - Do NOT invent properties that are not in the schema.
 - Use $repo_id as a parameter, do NOT inline the repo id.
-- RETURN a small, useful set of columns (e.g. file paths, endpoints, authors).
+- RETURN a small, useful set of columns.
 
 VERY IMPORTANT:
 - Return ONLY a valid Cypher query as plain text.
 - Do NOT wrap the query in ``` code fences.
 - Do NOT prefix with "cypher" or any other language tag.
-- Do NOT add any explanations before or after the query.
+- Do NOT add any explanations.
 
 User question:
 {question}
 """
-    resp = client.chat.completions.create(
-        model=OPENAI_MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0,
-    )
-    raw_query = resp.choices[0].message.content.strip()
-    return clean_cypher(raw_query)
+        raw_query = self._llm.chat(prompt, temperature=0.0)
+        return self._clean_cypher(raw_query)
 
+    def _run_cypher(self, cypher: str, repo_id: str) -> List[Dict]:
+        query = self._clean_cypher(cypher)
+        print("\n=== Running Cypher ===")
+        print(query)
+        print("======================\n")
+        try:
+            with self._driver.session() as session:
+                result = session.run(query, repo_id=repo_id)
+                rows = [r.data() for r in result]
+                print(f"Returned {len(rows)} rows from Neo4j")
+                return rows
+        except CypherSyntaxError as exc:
+            print("Cypher syntax error:", exc)
+            return []
+        except Exception as exc:  # noqa: BLE001
+            print("Neo4j error:", exc)
+            return []
 
-# ====== Neo4j Execution ======
-
-def run_cypher(cypher: str, repo_id: str) -> List[Dict]:
-    """
-    Run a Cypher query safely against Neo4j.
-    Logs the query and catches syntax errors.
-    """
-    cypher_clean = clean_cypher(cypher)
-
-    print("\n=== Running Cypher ===")
-    print(cypher_clean)
-    print("======================\n")
-    try:
-        with neo4j_driver.session() as session:
-            result = session.run(cypher_clean, repo_id=repo_id)
-            rows = [r.data() for r in result]
-            print(f"Returned {len(rows)} rows from Neo4j")
-            return rows
-    except CypherSyntaxError as e:
-        print("Cypher syntax error:", e)
-        return []
-    except Exception as e:
-        print("Neo4j error:", e)
-        return []
-
-
-# ====== Graph Answer Explanation ======
-
-def explain_graph_answer(question: str, rows: List[Dict]) -> str:
-    """
-    Use LLM to turn raw Neo4j rows into a natural language answer.
-    """
-    prompt = f"""
+    def _explain_answer(self, question: str, rows: List[Dict]) -> str:
+        prompt = f"""
 You are assisting a developer in understanding a repository.
 
 User question:
@@ -212,44 +206,55 @@ Explain the answer clearly based ONLY on this data.
 Reference file paths, endpoints, authors, or commits if present.
 If the data looks incomplete, mention that gently.
 """
-    resp = client.chat.completions.create(
-        model=OPENAI_MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.3,
-    )
-    return resp.choices[0].message.content.strip()
+        return self._llm.chat(prompt, temperature=0.3)
+
+    def answer(self, repo_id: str, question: str) -> Optional[Dict]:
+        """
+        Try to answer using the graph.
+        Returns a dict with answer and sources, or None if no data.
+        """
+        cypher = self._generate_cypher(repo_id, question)
+        rows = self._run_cypher(cypher, repo_id)
+
+        if not rows:
+            return None
+
+        answer = self._explain_answer(question, rows)
+        return {"answer": answer, "sources": rows}
 
 
-# ====== RAG Answer ======
-
-def rag_answer(repo_id: str, question: str) -> Dict:
+class RagQAService:
     """
-    RAG (Retrieval-Augmented Generation) over code/doc chunks.
-    Uses ChromaDB with repo_id filter to retrieve relevant chunks,
-    then LLM to explain based on provided context.
+    Handle RAG-based question answering using ChromaDB + LLM.
     """
-    results = collection.query(
-        query_texts=[question],
-        n_results=10,
-        where={"repo_id": repo_id},
-    )
 
-    docs = []
-    metas = []
+    def __init__(self, collection: chromadb.Collection, llm: LLMClient) -> None:
+        self._collection = collection
+        self._llm = llm
 
-    if results.get("documents") and results["documents"][0]:
-        docs = results["documents"][0]
-        metas = results["metadatas"][0]
-
-    if docs:
-        context = "\n\n---\n\n".join(
-            f"File: {m['file_path']} (chunk {m['chunk_index']})\n{d}"
-            for d, m in zip(docs, metas)
+    def answer(self, repo_id: str, question: str) -> Dict:
+        results = self._collection.query(
+            query_texts=[question],
+            n_results=10,
+            where={"repo_id": repo_id},
         )
-    else:
-        context = "NO_CONTEXT"
 
-    prompt = f"""
+        docs: List[str] = []
+        metas: List[Dict] = []
+
+        if results.get("documents") and results["documents"][0]:
+            docs = results["documents"][0]
+            metas = results["metadatas"][0]
+
+        if docs:
+            context = "\n\n---\n\n".join(
+                f"File: {m['file_path']} (chunk {m['chunk_index']})\n{d}"
+                for d, m in zip(docs, metas)
+            )
+        else:
+            context = "NO_CONTEXT"
+
+        prompt = f"""
 You are an assistant helping a developer understand an internal codebase.
 
 You are given some code and documentation snippets from the repository
@@ -274,29 +279,95 @@ Question:
 Context from the repository:
 {context}
 """
-    resp = client.chat.completions.create(
-        model=OPENAI_MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.4,
-    )
-    answer = resp.choices[0].message.content.strip()
+        answer_text = self._llm.chat(prompt, temperature=0.4)
 
-    sources = [
-        {"file_path": m["file_path"], "chunk_index": m["chunk_index"]}
-        for m in metas
-    ] if metas else []
+        sources = [
+            {"file_path": m["file_path"], "chunk_index": m["chunk_index"]}
+            for m in metas
+        ] if metas else []
 
-    return {"answer": answer, "sources": sources}
+        return {"answer": answer_text, "sources": sources}
 
 
-# ====== API Endpoints ======
+class ChatService:
+    """
+    Orchestrates classification, GraphQA, and RAGQA.
+    """
+
+    def __init__(
+        self,
+        classifier: QuestionClassifier,
+        graph_qa: GraphQAService,
+        rag_qa: RagQAService,
+    ) -> None:
+        self._classifier = classifier
+        self._graph_qa = graph_qa
+        self._rag_qa = rag_qa
+
+    def answer(self, repo_id: str, message: str) -> Dict:
+        qtype = self._classifier.classify(message)
+
+        if qtype == QuestionType.GRAPH_METADATA:
+            graph_result = self._graph_qa.answer(repo_id, message)
+            if graph_result is not None:
+                graph_result["mode"] = "graph"
+                return graph_result
+
+            # Fallback case
+            rag_result = self._rag_qa.answer(repo_id, message)
+            rag_result["mode"] = "rag_fallback"
+            return rag_result
+
+        # Default: RAG
+        rag_result = self._rag_qa.answer(repo_id, message)
+        rag_result["mode"] = "rag"
+        return rag_result
+
+
+# ---------- App Wiring ----------
+
+app = FastAPI(title="Repo Assistant Backend")
+
+# Shared infrastructure
+_neo4j_driver: Driver = GraphDatabase.driver(
+    SETTINGS.neo4j_uri,
+    auth=(SETTINGS.neo4j_user, SETTINGS.neo4j_password),
+)
+_chroma_client: PersistentClient = chromadb.PersistentClient(path=str(SETTINGS.vector_db_dir))
+_collection = _chroma_client.get_or_create_collection("repos")
+_llm_client = LLMClient(api_key=SETTINGS.openai_api_key, model=SETTINGS.openai_model)
+
+# Services
+_ingestion_service = RepoIngestionService(
+    neo4j_driver=_neo4j_driver,
+    chroma_client=_chroma_client,
+)
+_classifier = QuestionClassifier(llm=_llm_client)
+_graph_qa = GraphQAService(driver=_neo4j_driver, llm=_llm_client)
+_rag_qa = RagQAService(collection=_collection, llm=_llm_client)
+_chat_service = ChatService(
+    classifier=_classifier,
+    graph_qa=_graph_qa,
+    rag_qa=_rag_qa,
+)
+
+# Simple in-memory repo registry
+REPOS_REGISTRY: Dict[str, Dict] = {}
+
+
+@app.on_event("shutdown")
+def _shutdown_event() -> None:
+    _neo4j_driver.close()
+
+
+# ---------- Endpoints ----------
 
 @app.post("/ingest_repo")
-def ingest_repo_endpoint(req: IngestRequest):
+def ingest_repo_endpoint(req: IngestRequest) -> Dict:
     """
     Ingest a GitHub repo: clone, build Neo4j graph, build embeddings.
     """
-    repo_info = ingest_repo(req.repo_url, req.name)
+    repo_info: RepoInfo = _ingestion_service.ingest_repo(req.repo_url, req.name)
     REPOS_REGISTRY[repo_info.repo_id] = {
         "repo_id": repo_info.repo_id,
         "name": repo_info.name,
@@ -306,7 +377,7 @@ def ingest_repo_endpoint(req: IngestRequest):
 
 
 @app.get("/repos")
-def list_repos():
+def list_repos() -> List[Dict]:
     """
     Return the list of ingested repos known to this backend.
     """
@@ -314,7 +385,7 @@ def list_repos():
 
 
 @app.post("/chat")
-def chat(req: ChatRequest):
+def chat(req: ChatRequest) -> Dict:
     """
     Main chat endpoint:
     - Classifies question type
@@ -324,22 +395,4 @@ def chat(req: ChatRequest):
     if req.repo_id not in REPOS_REGISTRY:
         raise HTTPException(status_code=400, detail="Unknown repo_id. Ingest it first.")
 
-    qtype = classify_question(req.message)
-
-    if qtype == "GRAPH_METADATA":
-        cypher = generate_cypher(req.repo_id, req.message)
-        rows = run_cypher(cypher, req.repo_id)
-
-        # Fallback to RAG if graph query failed or returned no data
-        if not rows:
-            result = rag_answer(req.repo_id, req.message)
-            result["mode"] = "rag_fallback"
-            return result
-
-        answer = explain_graph_answer(req.message, rows)
-        return {"answer": answer, "sources": rows, "mode": "graph"}
-
-    # Default path: RAG over code for semantic questions
-    result = rag_answer(req.repo_id, req.message)
-    result["mode"] = "rag"
-    return result
+    return _chat_service.answer(req.repo_id, req.message)
